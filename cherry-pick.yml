@@ -1,0 +1,331 @@
+name: Cherry Pick On Comment
+
+on:
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  cherry-pick:
+    name: Cherry Pick
+    if: github.event.issue.pull_request != '' && startsWith(github.event.comment.body, '/cherry-pick ')
+    runs-on: ubuntu-latest
+    
+    steps:
+      - name: Extract target branch
+        id: extract
+        run: |
+          TARGET_BRANCH=$(echo '${{ github.event.comment.body }}' | cut -d ' ' -f 2)
+          echo "TARGET_BRANCH=$TARGET_BRANCH" >> $GITHUB_OUTPUT
+          echo "🎯 Target branch: $TARGET_BRANCH"
+
+      - name: Add working reaction
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.reactions.createForIssueComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              content: 'eyes'
+            });
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup Git
+        run: |
+          git config --global user.name "github-actions[bot]"
+          git config --global user.email "41898282+github-actions[bot]@users.noreply.github.com"
+
+      - name: Get PR commits and perform group cherry-pick
+        id: cherry-pick
+        env:
+          TARGET_BRANCH: ${{ steps.extract.outputs.TARGET_BRANCH }}
+          PR_NUMBER: ${{ github.event.issue.number }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -e
+          
+          echo "🔍 Getting PR information..."
+          
+          # Get PR data
+          PR_DATA=$(gh pr view $PR_NUMBER --json title,body,headRefName)
+          PR_TITLE=$(echo "$PR_DATA" | jq -r '.title')
+          SOURCE_BRANCH=$(echo "$PR_DATA" | jq -r '.headRefName')
+          
+          # Get all commits from the PR
+          COMMITS=$(gh pr view $PR_NUMBER --json commits --jq '.commits[].oid')
+          COMMIT_COUNT=$(echo "$COMMITS" | wc -l)
+          
+          echo "📋 PR Details:"
+          echo "  Title: $PR_TITLE"
+          echo "  Source: $SOURCE_BRANCH"
+          echo "  Target: $TARGET_BRANCH"
+          echo "  Commits: $COMMIT_COUNT"
+          
+          # Check if target branch exists
+          if ! git ls-remote --exit-code --heads origin $TARGET_BRANCH; then
+            echo "❌ Target branch '$TARGET_BRANCH' doesn't exist!"
+            echo "ERROR_MSG=Target branch not found" >> $GITHUB_ENV
+            exit 1
+          fi
+          
+          # Fetch and prepare branches
+          echo "🔄 Fetching latest changes..."
+          git fetch origin
+          git checkout origin/$TARGET_BRANCH -B $TARGET_BRANCH
+          
+          # Create timestamp for branch naming
+          TIMESTAMP=$(date +%Y%m%d-%H%M%S)
+          
+          # Track commits
+          SUCCESS_COMMITS=""
+          CONFLICT_COMMITS=""
+          TOTAL_CONFLICTS=0
+          
+          echo "🍒 Processing $COMMIT_COUNT commits..."
+          
+          # First pass - identify which commits will conflict
+          for COMMIT_SHA in $COMMITS; do
+            echo "Testing commit: $COMMIT_SHA"
+            
+            # Check if this is a merge commit
+            PARENT_COUNT=$(git rev-list --parents -n 1 $COMMIT_SHA | wc -w)
+            if [ $PARENT_COUNT -gt 2 ]; then
+              echo "🔀 Merge commit detected - adding to success: $COMMIT_SHA"
+              SUCCESS_COMMITS="$SUCCESS_COMMITS $COMMIT_SHA"
+              continue
+            fi
+            
+            # Test cherry-pick without actually doing it
+            if git cherry-pick --no-commit $COMMIT_SHA 2>/dev/null; then
+              echo "✅ Will succeed: $COMMIT_SHA"
+              SUCCESS_COMMITS="$SUCCESS_COMMITS $COMMIT_SHA"
+              git reset --hard HEAD  # Reset the test
+            else
+              # Check if it's just an empty commit
+              if git diff --cached --quiet && git diff --quiet 2>/dev/null; then
+                echo "📝 Empty commit - adding to success: $COMMIT_SHA"
+                SUCCESS_COMMITS="$SUCCESS_COMMITS $COMMIT_SHA"
+                git cherry-pick --abort 2>/dev/null || true
+                git reset --hard HEAD
+              else
+                echo "⚠️ Will conflict: $COMMIT_SHA"
+                CONFLICT_COMMITS="$CONFLICT_COMMITS $COMMIT_SHA"
+                TOTAL_CONFLICTS=$((TOTAL_CONFLICTS + 1))
+                git cherry-pick --abort 2>/dev/null || true
+                git reset --hard HEAD
+              fi
+            fi
+          done
+          
+          echo "📊 Analysis Summary:"
+          echo "  Total commits: $COMMIT_COUNT"
+          echo "  Will succeed: $(echo $SUCCESS_COMMITS | wc -w)"
+          echo "  Will conflict: $TOTAL_CONFLICTS"
+          
+          # Save results for next steps
+          echo "SUCCESS_COMMITS=$SUCCESS_COMMITS" >> $GITHUB_ENV
+          echo "CONFLICT_COMMITS=$CONFLICT_COMMITS" >> $GITHUB_ENV
+          echo "TOTAL_CONFLICTS=$TOTAL_CONFLICTS" >> $GITHUB_ENV
+          echo "COMMIT_COUNT=$COMMIT_COUNT" >> $GITHUB_ENV
+          echo "PR_TITLE=$PR_TITLE" >> $GITHUB_ENV
+          echo "TIMESTAMP=$TIMESTAMP" >> $GITHUB_ENV
+
+      - name: Create clean commits PR
+        id: create-clean-pr
+        if: env.SUCCESS_COMMITS != ''
+        env:
+          TARGET_BRANCH: ${{ steps.extract.outputs.TARGET_BRANCH }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          SUCCESS_COUNT=$(echo $SUCCESS_COMMITS | wc -w)
+          
+          if [ $SUCCESS_COUNT -gt 0 ]; then
+            # Create branch for clean commits
+            CLEAN_BRANCH="cherry-pick-clean-pr$PR_NUMBER-to-$TARGET_BRANCH-$TIMESTAMP"
+            echo "🌿 Creating clean branch: $CLEAN_BRANCH"
+            git checkout origin/$TARGET_BRANCH -B $CLEAN_BRANCH
+            
+            # Cherry-pick only successful commits
+            echo "🍒 Cherry-picking $SUCCESS_COUNT clean commits..."
+            for COMMIT_SHA in $SUCCESS_COMMITS; do
+              # Check if merge commit
+              PARENT_COUNT=$(git rev-list --parents -n 1 $COMMIT_SHA | wc -w)
+              if [ $PARENT_COUNT -gt 2 ]; then
+                echo "🔀 Skipping merge commit: $COMMIT_SHA"
+                continue
+              fi
+              
+              if git cherry-pick $COMMIT_SHA; then
+                echo "✅ Clean cherry-pick: $COMMIT_SHA"
+              else
+                # Handle empty commits
+                if git diff --cached --quiet && git diff --quiet; then
+                  echo "📝 Empty cherry-pick - skipping: $COMMIT_SHA"
+                  git cherry-pick --skip
+                else
+                  echo "❌ Unexpected conflict in clean commit: $COMMIT_SHA"
+                  exit 1
+                fi
+              fi
+            done
+            
+            # Push clean branch
+            echo "📤 Pushing clean branch..."
+            git push origin $CLEAN_BRANCH
+            
+            # Create clean PR
+            CLEAN_PR_URL=$(gh pr create \
+              --title "🍒 Cherry-pick (Clean): $PR_TITLE (to $TARGET_BRANCH)" \
+              --body "Cherry-picked $SUCCESS_COUNT conflict-free commits from PR #$PR_NUMBER to $TARGET_BRANCH. Ready for review and merge! 🚀
+
+            Requested by @${{ github.event.comment.user.login }}" \
+              --base $TARGET_BRANCH \
+              --head $CLEAN_BRANCH)
+            
+            CLEAN_PR_NUMBER=$(echo "$CLEAN_PR_URL" | grep -o '[0-9]*$')
+            echo "CLEAN_PR_NUMBER=$CLEAN_PR_NUMBER" >> $GITHUB_ENV
+            echo "CLEAN_PR_URL=$CLEAN_PR_URL" >> $GITHUB_ENV
+            echo "SUCCESS_COUNT=$SUCCESS_COUNT" >> $GITHUB_ENV
+          fi
+
+      - name: Create conflict commits PR
+        id: create-conflict-pr
+        if: env.CONFLICT_COMMITS != ''
+        env:
+          TARGET_BRANCH: ${{ steps.extract.outputs.TARGET_BRANCH }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if [ $TOTAL_CONFLICTS -gt 0 ]; then
+            # Create branch for conflict commits
+            CONFLICT_BRANCH="cherry-pick-conflicts-pr$PR_NUMBER-to-$TARGET_BRANCH-$TIMESTAMP"
+            echo "🌿 Creating conflict branch: $CONFLICT_BRANCH"
+            git checkout origin/$TARGET_BRANCH -B $CONFLICT_BRANCH
+            
+            # Cherry-pick conflict commits with resolution
+            echo "⚠️ Cherry-picking $TOTAL_CONFLICTS conflict commits..."
+            for COMMIT_SHA in $CONFLICT_COMMITS; do
+              echo "Processing conflict commit: $COMMIT_SHA"
+              
+              if git cherry-pick $COMMIT_SHA; then
+                echo "✅ Unexpected success: $COMMIT_SHA"
+              else
+                echo "🔧 Resolving conflicts for: $COMMIT_SHA"
+                # Add all files (including conflicted ones)
+                git add .
+                # Get original commit message
+                ORIGINAL_MSG=$(git log -1 --pretty=format:"%s" $COMMIT_SHA)
+                if ! git commit -m "🚧 CONFLICT: $ORIGINAL_MSG
+
+            Original commit: $COMMIT_SHA
+            ⚠️ This commit had merge conflicts - please review and fix!" --allow-empty; then
+                  git commit -m "🚧 Cherry-pick conflict: $COMMIT_SHA" --allow-empty
+                fi
+              fi
+            done
+            
+            # Push conflict branch
+            echo "📤 Pushing conflict branch..."
+            git push origin $CONFLICT_BRANCH
+            
+            # Create conflict PR as draft
+            CONFLICT_PR_URL=$(gh pr create \
+              --title "⚠️ Cherry-pick (Conflicts): $PR_TITLE (to $TARGET_BRANCH)" \
+              --body "🚧 **DRAFT - Requires Manual Resolution**
+
+            Cherry-picked $TOTAL_CONFLICTS commits with conflicts from PR #$PR_NUMBER to $TARGET_BRANCH.
+
+            **⚠️ Action Required:**
+            - Review each commit marked with 🚧 CONFLICT
+            - Resolve merge conflicts manually
+            - Test thoroughly before merging
+            - Remove this draft status when ready
+
+            **Conflict Commits:**
+            $(for sha in $CONFLICT_COMMITS; do echo "- \`$sha\`"; done)
+
+            Requested by @${{ github.event.comment.user.login }}" \
+              --base $TARGET_BRANCH \
+              --head $CONFLICT_BRANCH \
+              --draft)
+            
+            CONFLICT_PR_NUMBER=$(echo "$CONFLICT_PR_URL" | grep -o '[0-9]*$')
+            echo "CONFLICT_PR_NUMBER=$CONFLICT_PR_NUMBER" >> $GITHUB_ENV
+            echo "CONFLICT_PR_URL=$CONFLICT_PR_URL" >> $GITHUB_ENV
+          fi
+
+      - name: Success reaction and comment
+        if: success()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.reactions.createForIssueComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              content: '+1'
+            });
+            
+            const conflicts = parseInt(process.env.TOTAL_CONFLICTS || '0');
+            const successCount = parseInt(process.env.SUCCESS_COUNT || '0');
+            const commitCount = process.env.COMMIT_COUNT;
+            const cleanPrNumber = process.env.CLEAN_PR_NUMBER;
+            const cleanPrUrl = process.env.CLEAN_PR_URL;
+            const conflictPrNumber = process.env.CONFLICT_PR_NUMBER;
+            const conflictPrUrl = process.env.CONFLICT_PR_URL;
+            const targetBranch = '${{ steps.extract.outputs.TARGET_BRANCH }}';
+            
+            let message = `🍒 **Cherry-pick completed!**\n\n`;
+            message += `📊 **Summary:** ${commitCount} commits processed (to ${targetBranch} branch)\n\n`;
+            
+            if (cleanPrNumber) {
+              message += `✅ **Clean Commits:** ${successCount} commits - [PR #${cleanPrNumber}](${cleanPrUrl})\n`;
+              message += `   └─ 🚀 Ready to merge!\n\n`;
+            }
+            
+            if (conflictPrNumber) {
+              message += `⚠️ **Conflicted Commits:** ${conflicts} commits - [PR #${conflictPrNumber}](${conflictPrUrl})\n`;
+              message += `   └─ 🔧 Manual resolution required (Draft PR)\n\n`;
+            }
+            
+            if (!cleanPrNumber && !conflictPrNumber) {
+              message += `ℹ️ No commits to process.\n\n`;
+            }
+            
+            message += `---\n*Requested by @${{ github.event.comment.user.login }}*`;
+            
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: message
+            });
+
+      - name: Failure reaction and comment
+        if: failure()
+        uses: actions/github-script@v7
+        with:
+          script: |
+            await github.rest.reactions.createForIssueComment({
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              comment_id: context.payload.comment.id,
+              content: '-1'
+            });
+            
+            const runUrl = `https://github.com/${{ github.repository }}/actions/runs/${{ github.run_id }}`;
+            
+            await github.rest.issues.createComment({
+              issue_number: context.issue.number,
+              owner: context.repo.owner,
+              repo: context.repo.repo,
+              body: `❌ Cherry-pick failed! [View Logs](${runUrl})`
+            });
